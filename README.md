@@ -1,10 +1,10 @@
-# YouNeeK Satellite Tracker
+# YouNeeK™ Satellite Tracker™
 
 Real-time 3D satellite tracking on an interactive Earth globe — see what's flying overhead right now.
 
 ## About
 
-YouNeeK Satellite Tracker renders live satellite positions on a 3D globe using real TLE (Two-Line Element) orbital data from [CelesTrak](https://celestrak.org/). Track Starlink constellations, the ISS, and thousands of other objects in real time or simulate time forward and backward at adjustable speeds.
+YouNeeK™ Satellite Tracker™ (Starlit Tracker™) renders live satellite positions on a 3D globe using real TLE (Two-Line Element) orbital data from [CelesTrak](https://celestrak.org/). Track Starlink constellations, the ISS, and thousands of other objects in real time or simulate time forward and backward at adjustable speeds.
 
 ## Features
 
@@ -30,7 +30,7 @@ Open [http://localhost:5173](http://localhost:5173) in your browser.
 
 ## Deployment
 
-Production runs on **Cloudflare Workers** as a static-asset Worker with a small API script, served at [https://starlit.youneek.dev/](https://starlit.youneek.dev/).
+Production runs on **Cloudflare Workers** as a static-asset Worker with a small API script. **Starlit Tracker™** is served at [https://starlit.youneek.dev/](https://starlit.youneek.dev/).
 
 The repository ships a `wrangler.jsonc` that deploys the Vite build output (`dist/`) as Workers static assets with single-page-application routing (`not_found_handling = "single-page-application"`), so React Router works at the domain root. `worker/index.js` serves `GET /api/tle?group=` for the six groups (Starlink, stations, active, GPS, weather, science). It fetches public CelesTrak TLE data — no API key — caches each group for about two hours in the [Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/), and serves the last cached copy if CelesTrak fails. `/api/*` runs the Worker first; every other path is a static asset. Deploy with:
 
@@ -51,4 +51,6 @@ A GitHub Pages workflow (`.github/workflows/pages.yml`) is still available as a 
 
 ## Built By
 
-Andrew Gray — [YouNeeK](https://github.com/AndrewGrayYouNeeK)
+Andrew Gray — [YouNeeK™](https://github.com/AndrewGrayYouNeeK)
+
+YouNeeK™ · © 2026 Andrew Gray
