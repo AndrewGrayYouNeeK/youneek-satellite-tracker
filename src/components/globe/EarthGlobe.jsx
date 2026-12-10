@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useCallback } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { applyGlobeInteraction } from '@/lib/globe-interaction';
 import {
   DESKTOP_MIN_WIDTH,
   HOME_TILT_RAD,
@@ -45,9 +46,10 @@ export default function EarthGlobe({
   activeGroups = [],
   zoomDelta = 0,
   onSatelliteClick,
-  gyroRotation = null,
   focusSatellite = null,
   viewResetToken = 0,
+  overlayMarkers = [],
+  onEntityClick,
 }) {
   const containerRef = useRef(null);
   const sceneRef = useRef(null);
@@ -57,17 +59,18 @@ export default function EarthGlobe({
   const globeGroupRef = useRef(null);
   const satellitePointsRef = useRef([]);
   const satelliteDataRef = useRef(new Map());
+  const overlayPointsRef = useRef([]);
+  const overlayDataRef = useRef(new Map());
   const animationRef = useRef(null);
   const fittedRef = useRef(3);
   const distanceLockedRef = useRef(false);
   const framingRef = useRef(false);
   const frameRef = useRef(null);
-  const gyroRef = useRef(gyroRotation);
   const focusKeyRef = useRef('');
   const prevZoomDeltaRef = useRef(0);
   const viewResetSeenRef = useRef(viewResetToken);
-  const propsRef = useRef({ satellites, groupColors, activeGroups, onSatelliteClick });
-  propsRef.current = { satellites, groupColors, activeGroups, onSatelliteClick };
+  const propsRef = useRef({ satellites, groupColors, activeGroups, onSatelliteClick, overlayMarkers, onEntityClick });
+  propsRef.current = { satellites, groupColors, activeGroups, onSatelliteClick, overlayMarkers, onEntityClick };
 
   const rebuildPoints = useCallback(() => {
     const globe = globeGroupRef.current;
@@ -124,21 +127,43 @@ export default function EarthGlobe({
       addPointCloud(items.filter((sat) => !sat.highlighted), baseSize, groupColor);
       addPointCloud(items.filter((sat) => sat.highlighted), baseSize * 2.3, new THREE.Color(1, 1, 1));
     });
-  }, []);
 
-  useEffect(() => {
-    gyroRef.current = gyroRotation;
-    const controls = controlsRef.current;
-    if (!controls) return;
-    if (gyroRotation) {
-      controls.enabled = false;
-      controls.autoRotate = false;
-    } else {
-      controls.enabled = true;
-      if (globeGroupRef.current) globeGroupRef.current.rotation.set(0, 0, 0);
-      if (!focusKeyRef.current) controls.autoRotate = true;
-    }
-  }, [gyroRotation]);
+    // Real-time feed markers (flights, quakes, fires, events, alerts): one
+    // point cloud per kind so thousands of entities stay a handful of draws.
+    overlayPointsRef.current.forEach((pts) => {
+      globe.remove(pts);
+      pts.geometry.dispose();
+      pts.material.dispose();
+    });
+    overlayPointsRef.current = [];
+    overlayDataRef.current = new Map();
+    const overlayGrouped = {};
+    (propsRef.current.overlayMarkers || []).forEach((marker) => {
+      if (marker.lat == null || marker.lng == null) return;
+      const key = marker.kind || 'entity';
+      if (!overlayGrouped[key]) overlayGrouped[key] = [];
+      overlayGrouped[key].push(marker);
+    });
+    Object.values(overlayGrouped).forEach((items) => {
+      const positions = [];
+      const pointColors = [];
+      items.forEach((marker) => {
+        const vec = latLngToVector3(marker.lat, marker.lng, 1.012);
+        positions.push(vec.x, vec.y, vec.z);
+        const color = new THREE.Color(marker.color || '#ffffff');
+        pointColors.push(color.r, color.g, color.b);
+      });
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(pointColors, 3));
+      const pts = new THREE.Points(geo, new THREE.PointsMaterial({
+        vertexColors: true, color: 0xffffff, size: 0.032, transparent: true, opacity: 0.95, depthWrite: false,
+      }));
+      globe.add(pts);
+      overlayPointsRef.current.push(pts);
+      overlayDataRef.current.set(pts, items);
+    });
+  }, []);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -155,7 +180,16 @@ export default function EarthGlobe({
     camera.lookAt(0, 0, 0);
     cameraRef.current = camera;
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+    let renderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+    } catch (err) {
+      console.error(JSON.stringify({
+        event: 'globe_init_failed',
+        message: err instanceof Error ? err.message : String(err),
+      }));
+      return undefined;
+    }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(width, height);
     renderer.setClearColor(0x000000, 0);
@@ -163,6 +197,8 @@ export default function EarthGlobe({
     rendererRef.current = renderer;
 
     const controls = new OrbitControls(camera, renderer.domElement);
+    applyGlobeInteraction(controls, null);
+    containerRef.current?.setAttribute('data-orbit-controls', controls.enabled ? 'enabled' : 'disabled');
     controls.target.set(0, 0, 0);
     controls.enablePan = false;
     controls.enableDamping = true;
@@ -179,7 +215,7 @@ export default function EarthGlobe({
       controls.autoRotate = false;
     });
     controls.addEventListener('end', () => {
-      if (!gyroRef.current && !focusKeyRef.current) controls.autoRotate = true;
+      if (!focusKeyRef.current) controls.autoRotate = true;
     });
     controls.addEventListener('change', () => {
       if (framingRef.current) return;
@@ -339,7 +375,7 @@ export default function EarthGlobe({
         if (resetDistance) {
           cam.position.set(0, Math.sin(HOME_TILT_RAD) * dist, Math.cos(HOME_TILT_RAD) * dist);
           distanceLockedRef.current = false;
-          if (!gyroRef.current && !focusKeyRef.current) orbit.autoRotate = true;
+          if (!focusKeyRef.current) orbit.autoRotate = true;
         } else {
           const direction = cam.position.clone();
           if (direction.lengthSq() < 1e-6) direction.set(0, 0, 1);
@@ -360,11 +396,6 @@ export default function EarthGlobe({
 
     const animate = () => {
       animationRef.current = requestAnimationFrame(animate);
-      const gyro = gyroRef.current;
-      if (gyro && globeGroupRef.current) {
-        globeGroupRef.current.rotation.x = gyro.x;
-        globeGroupRef.current.rotation.y = gyro.y;
-      }
       controls.target.set(0, 0, 0);
       controls.update();
       renderer.render(scene, camera);
@@ -403,7 +434,7 @@ export default function EarthGlobe({
       pointerStart = null;
       if (dx * dx + dy * dy > 9) return;
       const click = propsRef.current.onSatelliteClick;
-      if (!click || !cameraRef.current) return;
+      if (!cameraRef.current) return;
       const rect = renderer.domElement.getBoundingClientRect();
       const x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
       const y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
@@ -411,6 +442,15 @@ export default function EarthGlobe({
       raycaster.params.Points.threshold = 0.02 * (camera.position.length() / 3);
       camera.updateMatrixWorld();
       raycaster.setFromCamera({ x, y }, camera);
+      const overlayHit = raycaster.intersectObjects(overlayPointsRef.current)[0];
+      if (overlayHit) {
+        const marker = overlayDataRef.current.get(overlayHit.object)?.[overlayHit.index];
+        if (marker) {
+          propsRef.current.onEntityClick?.(marker.entity);
+          return;
+        }
+      }
+      if (!click) return;
       const intersects = raycaster.intersectObjects(satellitePointsRef.current);
       if (intersects.length > 0) {
         const hit = intersects[0];
@@ -440,7 +480,7 @@ export default function EarthGlobe({
 
   useEffect(() => {
     rebuildPoints();
-  }, [satellites, groupColors, activeGroups, rebuildPoints]);
+  }, [satellites, groupColors, activeGroups, overlayMarkers, rebuildPoints]);
 
   useEffect(() => {
     if (zoomDelta === prevZoomDeltaRef.current) return;
@@ -459,15 +499,18 @@ export default function EarthGlobe({
 
   const focusRef = useRef(focusSatellite);
   focusRef.current = focusSatellite;
-  const focusKey = focusSatellite?.name ? `${focusSatellite.group}:${focusSatellite.name}` : '';
+  const focusLabel = focusSatellite?.name || focusSatellite?.title || focusSatellite?.id;
+  const focusKey = focusLabel ? `${focusSatellite.group || focusSatellite.kind || 'entity'}:${focusLabel}` : '';
   useEffect(() => {
     focusKeyRef.current = focusKey;
     const camera = cameraRef.current;
     const controls = controlsRef.current;
     const sat = focusRef.current;
     if (!camera || !controls) return;
-    if (!focusKey || sat?.lat == null || gyroRef.current) {
-      if (!gyroRef.current) controls.autoRotate = true;
+    applyGlobeInteraction(controls, null);
+    containerRef.current?.setAttribute('data-orbit-controls', controls.enabled ? 'enabled' : 'disabled');
+    if (!focusKey || sat?.lat == null) {
+      controls.autoRotate = true;
       return;
     }
     const direction = latLngToVector3(sat.lat, sat.lng, 1).normalize();
@@ -486,6 +529,6 @@ export default function EarthGlobe({
   }, [viewResetToken]);
 
   return (
-    <div ref={containerRef} className="w-full h-full cursor-grab active:cursor-grabbing" style={{ touchAction: 'none' }} />
+    <div ref={containerRef} data-orbit-controls="enabled" className="w-full h-full cursor-grab active:cursor-grabbing" style={{ touchAction: 'none' }} />
   );
 }
