@@ -38,6 +38,7 @@ Notes and limits, honestly stated:
 - **No API keys are needed or used.** NASA FIRMS satellite fire detections would need a `MAP_KEY`, so wildfires use keyless NASA EONET event reports instead; that is reporting, not per-hotspot satellite detection.
 - adsb.lol is regional: the flights layer merges 9 hub areas (North/South America, Europe, Middle East, East/Southeast Asia, Oceania) and says so in the panel. Aircraft outside those areas are not shown. OpenSky was evaluated and not used (slow/unreliable anonymously); airplanes.live now requires a key.
 - Every Worker feed route validates the upstream payload, caches the normalized result in the Cache API, serves the last cached copy marked stale if the upstream fails, and otherwise returns an honest `502` naming the source — never invented data.
+- Satellite groups go further, because CelesTrak refuses repeat downloads of a group inside its ~2h update window (HTTP 403) and the Cache API is per-colo and evictable, so it cannot be the fallback of record: `/api/tle` keeps the last good payload per group in a durable KV namespace (`TLE_KV`), serves a fresh KV copy from any colo without re-asking CelesTrak, and otherwise serves that real copy with `X-TLE-Stale: true` and `X-TLE-Fetched-At` headers. Failed upstream attempts back off for 15 minutes, and upstream fetches time out after 8s instead of hanging. With no copy at all, the route returns an honest `502`.
 
 ## Running Locally
 
@@ -55,7 +56,16 @@ Open the URL wrangler prints. (`npm run dev` also works for UI work, but the `/a
 
 Production runs on **Cloudflare Workers** as a static-asset Worker with a small API script, served at [https://starlit.youneek.dev/](https://starlit.youneek.dev/).
 
-The repository ships a `wrangler.jsonc` that deploys the Vite build output (`dist/`) as Workers static assets with single-page-application routing (`not_found_handling = "single-page-application"`), so React Router works at the domain root. `worker/index.js` routes `/api/tle` and the feed routes above (`/api/flights`, `/api/quakes`, `/api/fires`, `/api/events`, `/api/alerts`) through `worker/tle.js` / `worker/feeds.js`, which fetch the public upstreams — no API keys — cache in the [Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/), and serve the last cached copy if an upstream fails. `/api/*` runs the Worker first; every other path is a static asset. Deploy with:
+The repository ships a `wrangler.jsonc` that deploys the Vite build output (`dist/`) as Workers static assets with single-page-application routing (`not_found_handling = "single-page-application"`), so React Router works at the domain root. `worker/index.js` routes `/api/tle` and the feed routes above (`/api/flights`, `/api/quakes`, `/api/fires`, `/api/events`, `/api/alerts`) through `worker/tle.js` / `worker/feeds.js`, which fetch the public upstreams — no API keys — cache in the [Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/), and serve the last cached copy if an upstream fails. `/api/tle` additionally uses the KV namespace below as its durable fallback. `/api/*` runs the Worker first; every other path is a static asset.
+
+**One-off deploy-time setup for `/api/tle`:** the `TLE_KV` KV namespace must be created once and its real id pasted into `wrangler.jsonc` (the committed ids are all-zero placeholders) before deploying:
+
+```bash
+npx wrangler kv namespace create TLE_KV
+npx wrangler kv namespace create TLE_KV --preview
+```
+
+No other Cloudflare resources are created or changed by this repo. Deploy with:
 
 ```bash
 npm run deploy
