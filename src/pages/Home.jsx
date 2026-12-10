@@ -1,11 +1,19 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import SkyARView from '@/components/ar/SkyARView';
 import EarthGlobe from '@/components/globe/EarthGlobe';
-import SatellitePanel from '@/components/satellite/SatellitePanel';
+import Map2D from '@/components/globe/Map2D';
+import HudBar from '@/components/satellite/HudBar';
+import HelpOverlay from '@/components/satellite/HelpOverlay';
+import LayerRail from '@/components/satellite/LayerRail';
+import EventFeed, { EntityInfoPanel } from '@/components/satellite/EventFeed';
 import ZoomControls from '@/components/satellite/ZoomControls';
 import SatelliteInfoPanel from '@/components/satellite/SatelliteInfoPanel';
 import ARModeButton from '@/components/satellite/ARModeButton';
 import TimeControls from '@/components/satellite/TimeControls';
+import { FEED_LAYERS, fetchFeed } from '@/lib/feed-client';
+import { FEED_SOURCES } from '@/lib/feeds';
+import { mergeNewEvents, seedEventFeed } from '@/lib/event-feed';
+import { shortcutForEvent } from '@/lib/shortcuts';
 import {
   createSkyArController,
   readOrientationPermission,
@@ -36,6 +44,7 @@ export default function Home() {
   const controllerRef = useRef(null);
   const [satellites, setSatellites] = useState([]);
   const [satelliteCounts, setSatelliteCounts] = useState({});
+  const [satelliteFetchedAt, setSatelliteFetchedAt] = useState({});
   const [loading, setLoading] = useState({});
   const [initialLoading, setInitialLoading] = useState(true);
   const [loadErrors, setLoadErrors] = useState({});
@@ -43,6 +52,18 @@ export default function Home() {
   const failedGroups = useRef(new Set());
   const forceLoad = useRef(new Set());
   const [retryNonce, setRetryNonce] = useState(0);
+  const [viewMode, setViewMode] = useState(() => (new URLSearchParams(window.location.search).get('view') === 'map' ? 'map' : 'globe'));
+  const [feedState, setFeedState] = useState(() => Object.fromEntries(
+    Object.keys(FEED_LAYERS).map((key) => [key, { enabled: key === 'flights' || key === 'quakes', items: [], fetchedAt: null, source: FEED_SOURCES[key].source, note: null, error: null, loading: false }]),
+  ));
+  const [feedRetryNonce, setFeedRetryNonce] = useState({});
+  const [selectedEntity, setSelectedEntity] = useState(null);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [eventsOpen, setEventsOpen] = useState(() => typeof window === 'undefined' || window.innerWidth >= 640);
+  const [eventFeed, setEventFeed] = useState([]);
+  const [isOnline, setIsOnline] = useState(() => typeof navigator === 'undefined' || navigator.onLine !== false);
+  const seenEventIdsRef = useRef(new Set());
+  const eventSeededRef = useRef(false);
 
   const [simTime, setSimTime] = useState(Date.now());
   const [isPlaying, setIsPlaying] = useState(false);
@@ -153,6 +174,7 @@ export default function Home() {
       tleCache.current[groupKey] = tles;
       failedGroups.current.delete(groupKey);
       setSatelliteCounts(prev => ({ ...prev, [groupKey]: tles.length }));
+      setSatelliteFetchedAt(prev => ({ ...prev, [groupKey]: new Date().toISOString() }));
       return tles;
     } catch (err) {
       console.error(JSON.stringify({ event: 'group_load_failed', group: groupKey, message: err.message }));
@@ -269,6 +291,70 @@ export default function Home() {
     setRetryNonce(n => n + 1);
   }, []);
 
+  const enabledFeedsKey = Object.entries(feedState).filter(([, s]) => s.enabled).map(([k]) => k).join(',');
+  useEffect(() => {
+    const keys = enabledFeedsKey ? enabledFeedsKey.split(',') : [];
+    if (keys.length === 0) return undefined;
+    const controllers = [];
+    const timers = [];
+    keys.forEach((key) => {
+      const controller = new AbortController();
+      controllers.push(controller);
+      const load = async () => {
+        setFeedState(prev => ({ ...prev, [key]: { ...prev[key], loading: true } }));
+        try {
+          const payload = await fetchFeed(key, { signal: controller.signal });
+          setFeedState(prev => ({ ...prev, [key]: { ...prev[key], items: payload.items, fetchedAt: payload.fetchedAt, source: payload.source, note: payload.note, error: null, loading: false } }));
+        } catch (err) {
+          if (err?.name === 'AbortError') return;
+          setFeedState(prev => ({ ...prev, [key]: { ...prev[key], error: err.message || `Could not load data from ${FEED_SOURCES[key].source}`, loading: false } }));
+        }
+      };
+      load();
+      timers.push(setInterval(load, FEED_LAYERS[key].refreshMs));
+    });
+    return () => { controllers.forEach(c => c.abort()); timers.forEach(clearInterval); };
+  }, [enabledFeedsKey, feedRetryNonce]);
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => { window.removeEventListener('online', onOnline); window.removeEventListener('offline', onOffline); };
+  }, []);
+
+  // Event feed: first real snapshot seeds it, later polls prepend only
+  // never-before-seen events. Flights are continuous traffic, not events.
+  useEffect(() => {
+    const layerStates = {};
+    Object.entries(feedState).forEach(([key, state]) => {
+      if (key === 'flights' || !state.enabled || !state.items?.length) return;
+      layerStates[key] = { items: state.items.map(item => ({ ...item, layer: key, layerLabel: FEED_LAYERS[key].label, color: FEED_LAYERS[key].color, kindLabel: FEED_LAYERS[key].kindLabel })) };
+    });
+    if (Object.keys(layerStates).length === 0) return;
+    if (!eventSeededRef.current) {
+      const seeded = seedEventFeed(layerStates);
+      seeded.forEach(event => seenEventIdsRef.current.add(event.id));
+      setEventFeed(seeded);
+      eventSeededRef.current = true;
+      return;
+    }
+    const merged = mergeNewEvents(eventFeed, layerStates, seenEventIdsRef.current);
+    // eventFeed is intentionally not a dependency: merging is driven by feed polls.
+    seenEventIdsRef.current = merged.seenIds;
+    if (merged.added > 0) setEventFeed(merged.feed);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [feedState]);
+
+  const handleToggleFeed = useCallback((key) => {
+    setFeedState(prev => ({ ...prev, [key]: { ...prev[key], enabled: !prev[key].enabled, error: null } }));
+  }, []);
+  const handleRetryFeed = useCallback((key) => {
+    setFeedState(prev => ({ ...prev, [key]: { ...prev[key], enabled: true, error: null } }));
+    setFeedRetryNonce(prev => ({ ...prev, [key]: (prev[key] || 0) + 1 }));
+  }, []);
+
   const handleTimeScrub = useCallback((progress) => {
     const startOfDay = new Date();
     startOfDay.setUTCHours(0, 0, 0, 0);
@@ -299,6 +385,86 @@ export default function Home() {
     );
   }, [satellites, highlightedSat]);
 
+  const enrichFeedItem = useCallback((key, item) => ({
+    ...item, layer: key, color: FEED_LAYERS[key].color, kindLabel: FEED_LAYERS[key].kindLabel, source: item.source || FEED_SOURCES[key].source,
+  }), []);
+
+  const overlayMarkers = useMemo(() => {
+    const markers = [];
+    Object.entries(feedState).forEach(([key, state]) => {
+      if (!state.enabled) return;
+      (state.items || []).forEach((item) => {
+        const entity = enrichFeedItem(key, item);
+        markers.push({ id: item.id, kind: item.kind, title: item.title, lat: item.lat, lng: item.lng, color: FEED_LAYERS[key].color, entity });
+      });
+    });
+    return markers;
+  }, [feedState, enrichFeedItem]);
+
+  const mapMarkers = useMemo(() => [
+    ...visibleSatellites.map((sat) => ({
+      id: `sat:${sat.group}:${sat.name}`, kind: 'satellite', title: sat.name, lat: sat.lat, lng: sat.lng,
+      color: groupColors[sat.group] || '#ffffff', radius: sat.highlighted ? 4 : 1.6,
+      entity: { ...sat, kind: 'satellite', kindLabel: 'Satellite', title: sat.name },
+    })),
+    ...overlayMarkers.map((marker) => ({ ...marker, radius: marker.kind === 'quake' ? 3 : 2.4 })),
+  ], [visibleSatellites, overlayMarkers, groupColors]);
+
+  const feedEntityCount = overlayMarkers.length;
+  const totalEntityCount = totalCount + feedEntityCount;
+  const activeLayerCount = activeGroups.length + Object.values(feedState).filter(s => s.enabled).length;
+  const layerOrder = useMemo(() => [
+    ...Object.keys(SATELLITE_GROUPS),
+    ...Object.keys(FEED_LAYERS),
+  ], []);
+
+  const resetView = useCallback(() => setViewResetToken(token => token + 1), []);
+  const toggleFullscreen = useCallback(() => {
+    if (document.fullscreenElement) { Promise.resolve(document.exitFullscreen()).catch(() => {}); return; }
+    const node = document.documentElement;
+    if (typeof node.requestFullscreen === 'function') Promise.resolve(node.requestFullscreen()).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (trackerMode === 'sky-ar') return undefined;
+    const onKeyDown = (event) => {
+      const action = shortcutForEvent(event, layerOrder.length);
+      if (!action) return;
+      switch (action.type) {
+        case 'help': setHelpOpen(v => !v); break;
+        case 'fullscreen': toggleFullscreen(); break;
+        case 'reset-view': resetView(); break;
+        case 'toggle-view': setViewMode(v => (v === 'globe' ? 'map' : 'globe')); break;
+        case 'toggle-events': setEventsOpen(v => !v); break;
+        case 'escape': setHelpOpen(false); setSelectedEntity(null); setSelectedSat(null); setHighlightedSat(null); break;
+        case 'toggle-layer': {
+          const key = layerOrder[action.index];
+          if (Object.hasOwn(FEED_LAYERS, key)) handleToggleFeed(key);
+          else handleToggleGroup(key);
+          break;
+        }
+        default: {
+          const unknown = action.type;
+          throw new Error(`Unknown shortcut action: ${String(unknown)}`);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [trackerMode, layerOrder, toggleFullscreen, resetView, handleToggleFeed, handleToggleGroup]);
+
+  const handleSelectEntity = useCallback((entity) => {
+    if (!entity) { setSelectedEntity(null); return; }
+    if (entity.kind === 'satellite') {
+      const sat = satellites.find(s => s.name === entity.name && s.group === entity.group) || entity;
+      setSelectedSat(sat); setHighlightedSat(sat); setSelectedEntity(null);
+      return;
+    }
+    setSelectedEntity(entity);
+    setSelectedSat(null);
+    setHighlightedSat(null);
+  }, [satellites]);
+
   const chrome = trackerChrome(trackerMode);
   const timeControlProps = {
     simTime,
@@ -321,28 +487,36 @@ export default function Home() {
       )}
 
       <div className={`absolute inset-0 ${chrome.skyAr ? 'pointer-events-none' : ''}`} aria-hidden={chrome.skyAr ? true : undefined}>
-        <EarthGlobe
-          satellites={visibleSatellites}
-          groupColors={groupColors}
-          activeGroups={activeGroups}
-          zoomDelta={zoomDelta}
-          onSatelliteClick={(sat) => {
-            setSelectedSat(sat);
-            setHighlightedSat(sat);
-          }}
-          focusSatellite={highlightedSat}
-          viewResetToken={viewResetToken}
-        />
+        {viewMode === 'map' && !chrome.skyAr ? (
+          <Map2D markers={mapMarkers} onEntityClick={handleSelectEntity} focusEntity={selectedEntity || highlightedSat} viewResetToken={viewResetToken} />
+        ) : (
+          <EarthGlobe
+            satellites={visibleSatellites}
+            groupColors={groupColors}
+            activeGroups={activeGroups}
+            zoomDelta={zoomDelta}
+            onSatelliteClick={(sat) => {
+              setSelectedSat(sat);
+              setHighlightedSat(sat);
+              setSelectedEntity(null);
+            }}
+            onEntityClick={handleSelectEntity}
+            overlayMarkers={overlayMarkers}
+            focusSatellite={selectedEntity || highlightedSat}
+            viewResetToken={viewResetToken}
+          />
+        )}
       </div>
 
       {chrome.panels && (
         <>
+          <HudBar activeLayerCount={activeLayerCount} entityCount={totalEntityCount} connection={isOnline ? 'online' : 'offline'} viewMode={viewMode} onToggleView={() => setViewMode(v => (v === 'globe' ? 'map' : 'globe'))} onShowHelp={() => setHelpOpen(true)} />
           <ZoomControls
             onZoomIn={() => setZoomDelta(d => d + 1)}
             onZoomOut={() => setZoomDelta(d => d - 1)}
-            onResetView={() => setViewResetToken(token => token + 1)}
+            onResetView={resetView}
           />
-          <SatellitePanel
+          <LayerRail
             activeGroups={activeGroups}
             onToggleGroup={handleToggleGroup}
             satelliteCounts={satelliteCounts}
@@ -354,7 +528,13 @@ export default function Home() {
             searchResults={searchResults}
             onSelectSearchResult={handleSelectSearchResult}
             onRetryGroup={handleRetryGroup}
+            satelliteFetchedAt={satelliteFetchedAt}
+            feedState={feedState}
+            onToggleFeed={handleToggleFeed}
+            onRetryFeed={handleRetryFeed}
           />
+          <EventFeed events={eventFeed} open={eventsOpen} onToggle={() => setEventsOpen(v => !v)} onSelect={(event) => handleSelectEntity(event.item)} />
+          <EntityInfoPanel entity={selectedEntity} onClose={() => setSelectedEntity(null)} />
           <SatelliteInfoPanel
             satellite={selectedSat}
             onClose={() => {
@@ -362,6 +542,8 @@ export default function Home() {
               setHighlightedSat(null);
             }}
           />
+          <footer className="absolute bottom-2 left-3 z-10 hidden font-mono text-[10px] text-cyan-100/40 sm:block">YouNeeK™ · © 2026 Andrew Gray · Starlit Tracker™</footer>
+          <HelpOverlay open={helpOpen} onClose={() => setHelpOpen(false)} />
         </>
       )}
 

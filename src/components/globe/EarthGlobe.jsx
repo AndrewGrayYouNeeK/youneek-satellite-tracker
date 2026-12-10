@@ -48,6 +48,8 @@ export default function EarthGlobe({
   onSatelliteClick,
   focusSatellite = null,
   viewResetToken = 0,
+  overlayMarkers = [],
+  onEntityClick,
 }) {
   const containerRef = useRef(null);
   const sceneRef = useRef(null);
@@ -57,6 +59,8 @@ export default function EarthGlobe({
   const globeGroupRef = useRef(null);
   const satellitePointsRef = useRef([]);
   const satelliteDataRef = useRef(new Map());
+  const overlayPointsRef = useRef([]);
+  const overlayDataRef = useRef(new Map());
   const animationRef = useRef(null);
   const fittedRef = useRef(3);
   const distanceLockedRef = useRef(false);
@@ -65,8 +69,8 @@ export default function EarthGlobe({
   const focusKeyRef = useRef('');
   const prevZoomDeltaRef = useRef(0);
   const viewResetSeenRef = useRef(viewResetToken);
-  const propsRef = useRef({ satellites, groupColors, activeGroups, onSatelliteClick });
-  propsRef.current = { satellites, groupColors, activeGroups, onSatelliteClick };
+  const propsRef = useRef({ satellites, groupColors, activeGroups, onSatelliteClick, overlayMarkers, onEntityClick });
+  propsRef.current = { satellites, groupColors, activeGroups, onSatelliteClick, overlayMarkers, onEntityClick };
 
   const rebuildPoints = useCallback(() => {
     const globe = globeGroupRef.current;
@@ -122,6 +126,42 @@ export default function EarthGlobe({
       const baseSize = group === 'stations' ? 0.045 : 0.02;
       addPointCloud(items.filter((sat) => !sat.highlighted), baseSize, groupColor);
       addPointCloud(items.filter((sat) => sat.highlighted), baseSize * 2.3, new THREE.Color(1, 1, 1));
+    });
+
+    // Real-time feed markers (flights, quakes, fires, events, alerts): one
+    // point cloud per kind so thousands of entities stay a handful of draws.
+    overlayPointsRef.current.forEach((pts) => {
+      globe.remove(pts);
+      pts.geometry.dispose();
+      pts.material.dispose();
+    });
+    overlayPointsRef.current = [];
+    overlayDataRef.current = new Map();
+    const overlayGrouped = {};
+    (propsRef.current.overlayMarkers || []).forEach((marker) => {
+      if (marker.lat == null || marker.lng == null) return;
+      const key = marker.kind || 'entity';
+      if (!overlayGrouped[key]) overlayGrouped[key] = [];
+      overlayGrouped[key].push(marker);
+    });
+    Object.values(overlayGrouped).forEach((items) => {
+      const positions = [];
+      const pointColors = [];
+      items.forEach((marker) => {
+        const vec = latLngToVector3(marker.lat, marker.lng, 1.012);
+        positions.push(vec.x, vec.y, vec.z);
+        const color = new THREE.Color(marker.color || '#ffffff');
+        pointColors.push(color.r, color.g, color.b);
+      });
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(pointColors, 3));
+      const pts = new THREE.Points(geo, new THREE.PointsMaterial({
+        vertexColors: true, color: 0xffffff, size: 0.032, transparent: true, opacity: 0.95, depthWrite: false,
+      }));
+      globe.add(pts);
+      overlayPointsRef.current.push(pts);
+      overlayDataRef.current.set(pts, items);
     });
   }, []);
 
@@ -394,7 +434,7 @@ export default function EarthGlobe({
       pointerStart = null;
       if (dx * dx + dy * dy > 9) return;
       const click = propsRef.current.onSatelliteClick;
-      if (!click || !cameraRef.current) return;
+      if (!cameraRef.current) return;
       const rect = renderer.domElement.getBoundingClientRect();
       const x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
       const y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
@@ -402,6 +442,15 @@ export default function EarthGlobe({
       raycaster.params.Points.threshold = 0.02 * (camera.position.length() / 3);
       camera.updateMatrixWorld();
       raycaster.setFromCamera({ x, y }, camera);
+      const overlayHit = raycaster.intersectObjects(overlayPointsRef.current)[0];
+      if (overlayHit) {
+        const marker = overlayDataRef.current.get(overlayHit.object)?.[overlayHit.index];
+        if (marker) {
+          propsRef.current.onEntityClick?.(marker.entity);
+          return;
+        }
+      }
+      if (!click) return;
       const intersects = raycaster.intersectObjects(satellitePointsRef.current);
       if (intersects.length > 0) {
         const hit = intersects[0];
@@ -431,7 +480,7 @@ export default function EarthGlobe({
 
   useEffect(() => {
     rebuildPoints();
-  }, [satellites, groupColors, activeGroups, rebuildPoints]);
+  }, [satellites, groupColors, activeGroups, overlayMarkers, rebuildPoints]);
 
   useEffect(() => {
     if (zoomDelta === prevZoomDeltaRef.current) return;
@@ -450,7 +499,8 @@ export default function EarthGlobe({
 
   const focusRef = useRef(focusSatellite);
   focusRef.current = focusSatellite;
-  const focusKey = focusSatellite?.name ? `${focusSatellite.group}:${focusSatellite.name}` : '';
+  const focusLabel = focusSatellite?.name || focusSatellite?.title || focusSatellite?.id;
+  const focusKey = focusLabel ? `${focusSatellite.group || focusSatellite.kind || 'entity'}:${focusLabel}` : '';
   useEffect(() => {
     focusKeyRef.current = focusKey;
     const camera = cameraRef.current;
