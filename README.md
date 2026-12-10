@@ -1,4 +1,4 @@
-# YouNeeK Satellite Tracker — Starlit Tracker™
+# YouNeeK™ Satellite Tracker™ — Starlit Tracker™
 
 Real-time 3D satellite tracking on an interactive Earth globe — see what's flying overhead right now, plus live flights, earthquakes, wildfires, natural events and US severe-weather alerts. **Real data only: no mock, sample, random or placeholder entities anywhere in the UI.** If a feed fails, the layer shows an honest error naming its source; every layer lists its source and last-updated time.
 
@@ -74,6 +74,6 @@ A GitHub Pages workflow (`.github/workflows/pages.yml`) is still available as a 
 
 ## Built By
 
-Andrew Gray — [YouNeeK](https://github.com/AndrewGrayYouNeeK)
+Andrew Gray — [YouNeeK™](https://github.com/AndrewGrayYouNeeK)
 
 YouNeeK™ · © 2026 Andrew Gray
