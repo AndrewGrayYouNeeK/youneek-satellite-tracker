@@ -5,8 +5,28 @@
   "main": "worker/index.js",
   // Reviewed 2026-11-10. Dates before 2026-11-17 keep the current module
   // registry and request.signal defaults. This Worker uses fetch, the Cache
-  // API, and the assets binding only — no Node built-ins.
+  // API, a KV namespace (durable TLE fallback), and the assets binding
+  // only — no Node built-ins.
   "compatibility_date": "2026-11-10",
+  // Durable last-good TLE payloads, one key per CelesTrak group
+  // (tle:<group>). worker/tle.js serves this copy, marked stale, whenever
+  // CelesTrak refuses (403 inside its 2h update window) or fails, and does
+  // not re-fetch a group fetched successfully within that window.
+  //
+  // DEPLOY-TIME SETUP (one-off, before the next `wrangler deploy`):
+  //   npx wrangler kv namespace create TLE_KV
+  //   npx wrangler kv namespace create TLE_KV --preview
+  // Paste the real ids below, replacing the all-zero placeholders. The
+  // placeholders are intentionally invalid: deploying with them makes KV
+  // calls fail (the Worker then degrades to the old Cache-API-only
+  // behaviour and logs tle_kv_binding_missing / tle_store_* errors).
+  "kv_namespaces": [
+    {
+      "binding": "TLE_KV",
+      "id": "00000000000000000000000000000000",
+      "preview_id": "00000000000000000000000000000000"
+    }
+  ],
   "observability": {
     "enabled": true,
     "logs": {

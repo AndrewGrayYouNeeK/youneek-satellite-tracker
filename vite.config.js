@@ -2,13 +2,15 @@ import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 import path from 'path'
 import { fileURLToPath } from 'url'
-import { handleTleRequest } from './worker/tle.js'
+import { handleTleRequest, createMemoryTleStore } from './worker/tle.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
-// Dev stand-in for the Worker route. Production uses worker/index.js.
+// Dev stand-in for the Worker route. Production uses worker/index.js,
+// with a KV namespace as the durable store instead of this in-memory one.
 function tleDevApi() {
   const store = new Map()
+  const tleStore = createMemoryTleStore()
   const cache = {
     async match(request) {
       const hit = store.get(request.url)
@@ -28,6 +30,7 @@ function tleDevApi() {
           const pending = []
           const response = await handleTleRequest(new Request(url, { method: req.method || 'GET' }), {
             cache,
+            store: tleStore,
             waitUntil(promise) { pending.push(promise) },
           })
           await Promise.all(pending)
